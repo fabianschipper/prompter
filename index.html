@@ -114,6 +114,7 @@ select{background:#333;border:0;border-radius:10px;padding:9px 12px}
 </section>
 
 <section class="page" id="review" hidden>
+  <p class="hint" id="note" hidden></p>
   <video id="take" playsinline controls></video>
   <button class="main" id="save">Save video</button>
   <button class="second" id="again">Film again</button>
@@ -252,6 +253,36 @@ new ResizeObserver(layout).observe($('clip'));
 setInterval(() => { if (recStart) time(); }, 250);   // keeps the clock running while the words are paused
 addEventListener('orientationchange', () => setTimeout(layout, 300));
 
+// ---- unsaved take, kept on the phone second by second in case the app closes
+const db = new Promise(done => {
+  try {
+    const q = indexedDB.open('prompter', 1);
+    q.onupgradeneeded = () => q.result.createObjectStore('take');
+    q.onsuccess = () => done(q.result); q.onerror = () => done(null);
+  } catch { done(null); }
+});
+async function kept(mode, work) {
+  const d = await db; if (!d) return;
+  return new Promise(done => {
+    try {
+      const t = d.transaction('take', mode), q = work(t.objectStore('take'));
+      t.oncomplete = () => done(q && q.result); t.onerror = t.onabort = () => done();
+    } catch { done(); }
+  });
+}
+const keep = (key, value) => kept('readwrite', o => o.put(value, key));
+const forget = () => kept('readwrite', o => o.clear());
+async function recover() {
+  const about = await kept('readonly', o => o.get('about')); if (!about) return;
+  const parts = await kept('readonly', o => o.getAll(IDBKeyRange.bound(0, Infinity))) || [];
+  if (parts.reduce((n, b) => n + b.size, 0) < 20000) return forget();   // closed before anything was filmed
+  if ($('list').hidden) return;
+  // Copied into memory, so it stays usable after the kept copy is cleared.
+  const data = await Promise.all(parts.map(b => b.arrayBuffer()));
+  current = scripts.find(s => s.id === about.script) || scripts[0] || { id: 'none', title: '', body: '' };
+  review(new Blob(data, { type: parts[0].type || about.type }), 'This take wasn’t saved last time.');
+}
+
 // ---- camera and recording
 let stream = null, recorder = null, chunks = [], recStart = 0, counting = false, timer = 0, blob = null, url = '', saved = false, lock = null, session = 0;
 async function startCam() {
@@ -291,9 +322,10 @@ $('rec').onclick = () => {
 function record() {
   const type = ['video/mp4', 'video/webm'].find(t => MediaRecorder.isTypeSupported(t));
   chunks = [];
+  forget(); keep('about', { script: current.id, type }); let part = 0;
   try {
     const r = recorder = new MediaRecorder(stream, { mimeType: type, videoBitsPerSecond: 12e6, audioBitsPerSecond: 192e3 });
-    r.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+    r.ondataavailable = e => { if (e.data.size) { chunks.push(e.data); keep(part++, e.data); } };
     r.onstart = () => { recStart = performance.now(); setPlaying(true); };
     r.onerror = () => stopRec();
     r.onstop = finish;
@@ -304,9 +336,16 @@ function stopRec() { setPlaying(false); if (recorder && recorder.state !== 'inac
 function finish() {
   recStart = 0; shown = ''; busy(false); setPlaying(false); pos = 0; place();
   if (!chunks.length) return say('That take didn’t record. Please try again.');
-  blob = new Blob(chunks, { type: chunks[0].type || recorder.mimeType }); chunks = []; saved = false;
-  URL.revokeObjectURL(url); url = URL.createObjectURL(blob);
-  session++; stopTracks();
+  const b = new Blob(chunks, { type: chunks[0].type || recorder.mimeType }); chunks = [];
+  session++; stopTracks(); review(b, '');
+}
+$('take').onerror = () => {
+  if (!blob || $('review').hidden) return;
+  $('note').textContent = 'This take doesn’t play here. You can still save it and try it in Photos.'; $('note').hidden = false;
+};
+function review(b, note) {
+  blob = b; saved = false; URL.revokeObjectURL(url); url = URL.createObjectURL(b);
+  $('note').textContent = note; $('note').hidden = !note;
   $('take').src = url; $('save').textContent = 'Save video'; show('review');
 }
 $('save').onclick = async () => {
@@ -315,14 +354,15 @@ $('save').onclick = async () => {
   const name = `Take ${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}.${two(d.getMinutes())}.${ext}`;
   const file = new File([blob], name, { type: blob.type.split(';')[0] });
   if (navigator.canShare?.({ files: [file] })) {
-    try { await navigator.share({ files: [file] }); } catch (e) { if (e.name === 'AbortError') return; return download(name); }
+    try { await navigator.share({ files: [file] }); } catch (e) { if (e.name === 'AbortError') return; download(name); }
   } else download(name);
-  saved = true; $('save').textContent = 'Save again';
+  saved = true; forget(); $('save').textContent = 'Save again';
 };
-function download(name) { const a = document.createElement('a'); a.href = url; a.download = name; document.body.append(a); a.click(); a.remove(); saved = true; }
+function download(name) { const a = document.createElement('a'); a.href = url; a.download = name; document.body.append(a); a.click(); a.remove(); }
 $('again').onclick = async () => {
   if (!saved && !await ask('This take isn’t saved. Film again and lose it?', 'Lose this take')) return;
-  $('take').removeAttribute('src'); $('take').load(); URL.revokeObjectURL(url); url = ''; blob = null; openFilm();
+  $('take').removeAttribute('src'); $('take').load(); URL.revokeObjectURL(url); url = ''; blob = null; forget();
+  if (count(current.body)) openFilm(); else drawList();
 };
 addEventListener('beforeunload', e => { if (recStart || (blob && !saved)) e.preventDefault(); });
 
@@ -350,6 +390,7 @@ $('settings').oninput = () => {
   store('prompter.prefs', prefs); fill(); layout(); if (cam !== prefs.cam) startCam();
 };
 drawList();
+recover();
 }
 </script>
 </body>
